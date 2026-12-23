@@ -1,0 +1,1091 @@
+-- ============================================================
+-- Bunny Hub | Blox Fruits — Final Fixed Single Script
+-- Fixes: FireComm vararg syntax error + PvP + 4-weapon combo
+-- Android / iOS / PC | GitHub Ready
+-- ============================================================
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local HttpService = game:GetService("HttpService")
+local TweenService = game:GetService("TweenService")
+local VirtualUser = game:GetService("VirtualUser")
+local UserInputService = game:GetService("UserInputService")
+local TeleportService = game:GetService("TeleportService")
+local CollectionService = game:GetService("CollectionService")
+local LocalPlayer = Players.LocalPlayer
+local unpackFn = table.unpack or unpack
+
+local function GetGuiParent()
+    local ok, hui = pcall(function() if gethui then return gethui() end end)
+    if ok and hui then return hui end
+    local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok2 and cg then return cg end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local GuiParent = GetGuiParent()
+local IS_TOUCH = UserInputService.TouchEnabled
+local IS_PC = UserInputService.KeyboardEnabled
+
+local function Notify(txt)
+    pcall(function()
+        game:GetService("StarterGui"):SetCore("SendNotification", {
+            Title = "Bunny Hub", Text = tostring(txt), Duration = 5
+        })
+    end)
+    print("[Bunny Hub] " .. tostring(txt))
+end
+
+-- ============ REMOTES ============
+local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+local CommF_ = Remotes and Remotes:FindFirstChild("CommF_")
+local CommRE = Remotes and Remotes:FindFirstChild("CommRE")
+local NetMod = ReplicatedStorage:FindFirstChild("Modules") and ReplicatedStorage.Modules:FindFirstChild("Net")
+local Net = nil
+if NetMod then
+    local ok, n = pcall(function() return require(NetMod) end)
+    if ok then Net = n end
+end
+local LegacyRegHit, LegacyRegAttack = nil, nil
+pcall(function()
+    if NetMod then
+        LegacyRegHit = NetMod:FindFirstChild("RE/RegisterHit") or NetMod:FindFirstChild("RegisterHit")
+        LegacyRegAttack = NetMod:FindFirstChild("RE/RegisterAttack") or NetMod:FindFirstChild("RegisterAttack")
+    end
+end)
+
+-- ============ CONFIG ============
+local Config = {
+    AutoBountyHunt = false,
+    ForcePvPOn = true,
+    BountyLowestHP = false,
+    BountySafeZoneSkip = true,
+    BountyMaxDist = 1200,
+    ComboTickRate = 0.14,
+    AimOffset = 6,
+    StepSize = 90,
+    StepDelay = 0.10,
+    AutoFarmLevel = false,
+    AutoWorkSystem = false,
+    AutoFarmNearest = false,
+    AutoSecretQuests = false,
+    FarmSpeed = 0.25,
+    AutoNoClip = false,
+    AntiAFK = true,
+    Cooldowns = {
+        Fruit_V = 32, Fruit_C = 20, Fruit_X = 13, Fruit_Z = 9,
+        Sword_X = 13, Sword_Z = 9,
+        Gun_X = 11, Gun_Z = 6,
+        Melee_C = 20, Melee_X = 13, Melee_Z = 9,
+    },
+}
+
+local State = {
+    CurrentTarget = nil, DeathConn = nil, KilledCount = 0,
+    LastKilled = "None", LastHitTime = 0, LastDamageTime = 0,
+    LastTargetHP = 0, LocalStartBounty = 0, LocalAlive = true,
+    SkillLastUsed = {}, LastPvPAttempt = 0,
+    SafeZoneCache = {}, SafeZoneLastRefresh = 0, ApproachRunning = false,
+}
+
+-- ============ HELPERS ============
+local function GetChar()
+    local c = LocalPlayer.Character
+    if not c then return nil, nil, nil end
+    return c, c:FindFirstChild("HumanoidRootPart"), c:FindFirstChildOfClass("Humanoid")
+end
+
+local function GetBounty(plr)
+    local ls = plr:FindFirstChild("leaderstats")
+    if not ls then return 0 end
+    local b = ls:FindFirstChild("Bounty")
+    local h = ls:FindFirstChild("Honor")
+    return math.max((b and tonumber(b.Value)) or 0, (h and tonumber(h.Value)) or 0)
+end
+
+local function GetDist(a, b) return (a - b).Magnitude end
+
+local function IsValidPos(p)
+    if not p then return false end
+    if p.X ~= p.X or p.Y ~= p.Y or p.Z ~= p.Z then return false end
+    if p.Y < -100 or p.Y > 5000 then return false end
+    return true
+end
+
+-- FIXED: no vararg inside nested function
+local function FireComm(...)
+    if not CommF_ then return end
+    local args = { ... }
+    pcall(function()
+        CommF_:InvokeServer(unpackFn(args))
+    end)
+end
+
+-- ============ PVP ============
+local function IsLocalPvPOn()
+    local v = LocalPlayer:GetAttribute("PvPEnabled")
+    if v ~= nil then return v == true end
+    local d = LocalPlayer:GetAttribute("PvPDisabled")
+    if d ~= nil then return d == false end
+    local char = LocalPlayer.Character
+    if char then
+        local cv = char:GetAttribute("PvPEnabled")
+        if cv ~= nil then return cv == true end
+        local cd = char:GetAttribute("PvPDisabled")
+        if cd ~= nil then return cd == false end
+    end
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        for _, d2 in ipairs(pg:GetDescendants()) do
+            if d2:IsA("TextLabel") and d2.Text then
+                local t = d2.Text:lower()
+                if t:find("pvp") then
+                    if t:find("on") or t:find("enabled") then return true end
+                    if t:find("off") or t:find("disabled") then return false end
+                end
+            end
+        end
+    end
+    return false
+end
+
+local function ForcePvPOn()
+    if not Config.ForcePvPOn then return end
+    if IsLocalPvPOn() then return end
+    if tick() - State.LastPvPAttempt < 3 then return end
+    State.LastPvPAttempt = tick()
+
+    for _, remoteName in ipairs({"PvP","TogglePvP","PvPToggle","EnablePvP","ChangePvP","SetPvP","PvPOn"}) do
+        FireComm(remoteName)
+    end
+    if CommRE then
+        for _, n in ipairs({"PvP","TogglePvP","PvPToggle","EnablePvP"}) do
+            pcall(function() CommRE:FireServer(n) end)
+        end
+    end
+    if Net and Net.FireServer then
+        pcall(function() Net:FireServer("PvPToggle") end)
+        pcall(function() Net:FireServer("TogglePvP") end)
+    end
+    pcall(function()
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        if not pg then return end
+        for _, d in ipairs(pg:GetDescendants()) do
+            if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible then
+                local n = d.Name:lower()
+                local txt = d:IsA("TextButton") and (d.Text or ""):lower() or ""
+                if (n:find("pvp") or txt:find("pvp")) and not n:find("safe") then
+                    pcall(function() if firesignal then firesignal(d.MouseButton1Click) end end)
+                    pcall(function() if firesignal then firesignal(d.Activated) end end)
+                    local pos = d.AbsolutePosition + d.AbsoluteSize / 2
+                    pcall(function()
+                        VirtualUser:CaptureController()
+                        VirtualUser:ClickButton1(pos)
+                    end)
+                    return
+                end
+            end
+        end
+    end)
+end
+
+-- ============ SAFE ZONES ============
+local SAFE_KEYWORDS = {"safe","pvp off","pvpoff","no pvp","peace","safezone","safearea"}
+
+local function RefreshSafeZones()
+    if tick() - State.SafeZoneLastRefresh < 30 then return end
+    State.SafeZoneLastRefresh = tick()
+    State.SafeZoneCache = {}
+    local map = Workspace:FindFirstChild("Map") or Workspace
+    for _, d in ipairs(map:GetDescendants()) do
+        if d:IsA("BasePart") then
+            local n = d.Name:lower()
+            for _, k in ipairs(SAFE_KEYWORDS) do
+                if n:find(k, 1, true) then table.insert(State.SafeZoneCache, d); break end
+            end
+        end
+    end
+    for _, tag in ipairs({"SafeZone","NoPvP","PvPDisabled"}) do
+        for _, obj in ipairs(CollectionService:GetTagged(tag)) do
+            if obj:IsA("BasePart") then table.insert(State.SafeZoneCache, obj) end
+        end
+    end
+end
+
+local function IsInSafeZone(char)
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return true end
+    for _, z in ipairs(State.SafeZoneCache) do
+        if z and z.Parent then
+            local size = math.max(z.Size.X, z.Size.Y, z.Size.Z)
+            if (z.Position - hrp.Position).Magnitude < size * 1.5 + 10 then return true end
+        end
+    end
+    return false
+end
+
+local function IsTargetAttackable(plr, char)
+    if not char or not plr then return false end
+    if char:FindFirstChild("ForceField") then return false end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum or hum.Health <= 0 then return false end
+    if not Config.BountySafeZoneSkip then return true end
+    if char:GetAttribute("InSafeZone") == true then return false end
+    if char:GetAttribute("SafeZone") == true then return false end
+    if char:GetAttribute("PvPDisabled") == true then return false end
+    if plr:GetAttribute("PvPDisabled") == true then return false end
+    if plr:GetAttribute("PvPEnabled") == false then return false end
+    if IsInSafeZone(char) then return false end
+    return true
+end
+
+-- ============ WEAPONS ============
+local WEAPON_PATTERNS = {
+    Gun = {"slingshot","flintlock","cannon","bazooka","acidum","magma blaster","serpent bow","kabucha","soul guitar","skull guitar","rifle","blaster","gun","bow","launcher","cannonball"},
+    Sword = {"sword","blade","cursed","shark","soul","tushita","yoru","bisento","shisui","cutlass","sabre","saber","katana","trident","staff","pole","wando","guitar","halloween","dual","dark blade","triple"},
+    Melee = {"combat","black leg","fishman","superhuman","godhuman","dragon talon","death step","electric claw","sharkman","sanguine"},
+    Fruit = {"fruit","dough","kitsune","leopard","dragon","venom","shadow","control","rumble","magma","light","ice","blizzard","portal","spirit","pain","gravity","mammoth","gas","trex","t-rex","buddha","phoenix","sound","quake","spider","spring","smoke","flame","dark","paw","barrier","yet","rocket","spin","chop","bomb","spike","falcon"},
+}
+
+local function MatchesAny(text, list)
+    local lower = text:lower()
+    for _, k in ipairs(list) do
+        if lower:find(k, 1, true) then return true end
+    end
+    return false
+end
+
+local function DetectWeapons()
+    local found = {Fruit=nil, Sword=nil, Gun=nil, Melee=nil}
+    local char = LocalPlayer.Character
+    local backpack = LocalPlayer:FindFirstChild("Backpack")
+    local function scan(parent)
+        if not parent then return end
+        for _, item in ipairs(parent:GetChildren()) do
+            if item:IsA("Tool") then
+                local full = item.Name .. " " .. (item.ToolTip or "")
+                if not found.Gun and MatchesAny(full, WEAPON_PATTERNS.Gun) then found.Gun = item end
+                if not found.Sword and MatchesAny(full, WEAPON_PATTERNS.Sword) then found.Sword = item end
+                if not found.Melee and MatchesAny(full, WEAPON_PATTERNS.Melee) then found.Melee = item end
+                if not found.Fruit and MatchesAny(full, WEAPON_PATTERNS.Fruit) then found.Fruit = item end
+            end
+        end
+    end
+    scan(char); scan(backpack)
+    return found
+end
+
+local function Equip(tool)
+    if not tool then return end
+    local char = LocalPlayer.Character
+    if char and char:FindFirstChildOfClass("Humanoid") then
+        pcall(function() char:FindFirstChildOfClass("Humanoid"):EquipTool(tool) end)
+    end
+end
+
+local function FindSkillButton(letter)
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    local upper = letter:upper()
+    local best = nil
+    for _, d in ipairs(pg:GetDescendants()) do
+        if (d:IsA("TextButton") or d:IsA("ImageButton")) and d.Visible and d.AbsoluteSize.X > 20 then
+            local n = d.Name:upper()
+            if n == upper or n == ("SKILL" .. upper) or n == ("ABILITY" .. upper) then return d end
+            if d:IsA("TextButton") and d.Text and d.Text:upper() == upper then return d end
+            for _, child in ipairs(d:GetChildren()) do
+                if child:IsA("TextLabel") and child.Text and child.Text:upper() == upper then
+                    best = best or d
+                end
+            end
+        end
+    end
+    return best
+end
+
+local function FireSkill(keyCode, skillLetter, tool)
+    if IS_PC then
+        pcall(function() if keypress then keypress(keyCode) end end)
+        pcall(function() if keyrelease then keyrelease(keyCode) end end)
+    end
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:TypeKey(keyCode)
+    end)
+    if IS_TOUCH then
+        local btn = FindSkillButton(skillLetter)
+        if btn then
+            pcall(function() if firesignal then firesignal(btn.MouseButton1Click) end end)
+            pcall(function() if firesignal then firesignal(btn.MouseButton1Down) end end)
+            pcall(function() if firesignal then firesignal(btn.Activated) end end)
+            pcall(function()
+                local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+                VirtualUser:CaptureController()
+                VirtualUser:ClickButton1(pos)
+            end)
+        end
+    end
+    if tool then pcall(function() tool:Activate() end) end
+end
+
+local function SendHit(target)
+    if not target or not target.Char then return end
+    local char, hrp = target.Char, target.HRP
+    if not char.Parent or not hrp or not hrp.Parent then return end
+    State.LastHitTime = os.time()
+
+    if Net and Net.FireServer then
+        pcall(function()
+            Net:FireServer("RegisterAttack", 0.1)
+            Net:FireServer("RegisterHit", {char})
+        end)
+        pcall(function() Net:FireServer("RegisterHit", char) end)
+    end
+    if LegacyRegAttack then pcall(function() LegacyRegAttack:FireServer(0.1) end) end
+    if LegacyRegHit then
+        pcall(function() LegacyRegHit:FireServer(hrp) end)
+        pcall(function() LegacyRegHit:FireServer({char}) end)
+    end
+    if CommRE then pcall(function() CommRE:FireServer("RegisterHit", char) end) end
+end
+
+local function AimAt(targetHRP)
+    local _, hrp = GetChar()
+    if not hrp or not targetHRP or not targetHRP.Parent then return end
+    if not IsValidPos(targetHRP.Position) then return end
+    if GetDist(targetHRP.Position, hrp.Position) > 250 then return end
+    local cf = targetHRP.CFrame * CFrame.new(0, 4, Config.AimOffset)
+    hrp.CFrame = CFrame.lookAt(cf.Position, targetHRP.Position)
+end
+
+local function SafeApproach(targetHRP)
+    if State.ApproachRunning then return true end
+    State.ApproachRunning = true
+    local char, hrp, hum = GetChar()
+    if not hrp or not hum or hum.Health <= 0 then State.ApproachRunning = false; return false end
+    if not targetHRP or not targetHRP.Parent then State.ApproachRunning = false; return false end
+    for _ = 1, 2 do
+        if not State.LocalAlive or not targetHRP.Parent then break end
+        local myPos, tgtPos = hrp.Position, targetHRP.Position
+        local dist = GetDist(myPos, tgtPos)
+        if dist <= 12 then break end
+        if not IsValidPos(tgtPos) then break end
+        local dir = (tgtPos - myPos).Unit
+        local step = math.min(dist, Config.StepSize)
+        local moveTo = myPos + dir * step
+        hrp.CFrame = CFrame.lookAt(Vector3.new(moveTo.X, tgtPos.Y + 4, moveTo.Z), tgtPos)
+        task.wait(Config.StepDelay)
+    end
+    State.ApproachRunning = false
+    return true
+end
+
+local function ClearCurrentTarget()
+    if State.DeathConn then pcall(function() State.DeathConn:Disconnect() end); State.DeathConn = nil end
+    State.CurrentTarget = nil
+end
+
+local function GetValidTargets()
+    local list = {}
+    local _, myHRP = GetChar()
+    if not myHRP then return list end
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer then
+            local char = plr.Character
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            if hrp and hum and hum.Health > 0 then
+                local bounty = GetBounty(plr)
+                if bounty > 0 then
+                    local sameTeam = (LocalPlayer.Team ~= nil and plr.Team == LocalPlayer.Team)
+                    if not sameTeam and IsTargetAttackable(plr, char) then
+                        table.insert(list, {Player=plr, Char=char, HRP=hrp, Hum=hum, Bounty=bounty, Dist=GetDist(myHRP.Position, hrp.Position)})
+                    end
+                end
+            end
+        end
+    end
+    if Config.BountyLowestHP then
+        table.sort(list, function(a,b)
+            if a.Hum.Health == b.Hum.Health then return a.Dist < b.Dist end
+            return a.Hum.Health < b.Hum.Health
+        end)
+    else
+        table.sort(list, function(a,b) return a.Dist < b.Dist end)
+    end
+    return list
+end
+
+local function ValidateTarget()
+    local t = State.CurrentTarget
+    if not t or not State.LocalAlive then return false end
+    if not (t.Player and t.Player.Parent == Players) then return false end
+    if not (t.Char and t.Char.Parent) then return false end
+    if not (t.Hum and t.Hum.Health > 0) then return false end
+    if not IsTargetAttackable(t.Player, t.Char) then return false end
+    return true
+end
+
+local function LockNewTarget()
+    if not State.LocalAlive then return false end
+    ClearCurrentTarget()
+    local list = GetValidTargets()
+    if #list == 0 then return false end
+    local t = list[1]
+    State.CurrentTarget = t
+    State.LocalStartBounty = GetBounty(LocalPlayer)
+    State.LastHitTime = 0
+    State.LastDamageTime = tick()
+    State.LastTargetHP = t.Hum.Health
+    local tName = t.Player and t.Player.Name or "Unknown"
+    local tBounty = t.Bounty or 0
+
+    State.DeathConn = t.Hum.Died:Connect(function()
+        task.wait(0.35)
+        local newB = GetBounty(LocalPlayer)
+        if newB > State.LocalStartBounty or (os.time() - State.LastHitTime <= 5) then
+            State.KilledCount = State.KilledCount + 1
+            State.LastKilled = string.format("%s (B:%d)", tName, tBounty)
+        end
+        ClearCurrentTarget()
+        task.spawn(function() task.wait(0.25); LockNewTarget() end)
+    end)
+    return true
+end
+
+local KEY_MAP = { Z = Enum.KeyCode.Z, X = Enum.KeyCode.X, C = Enum.KeyCode.C, V = Enum.KeyCode.V }
+local BURST_ORDER = {
+    {"Fruit","V"}, {"Fruit","C"}, {"Fruit","X"}, {"Fruit","Z"},
+    {"Sword","X"}, {"Sword","Z"},
+    {"Melee","C"}, {"Melee","X"}, {"Melee","Z"},
+    {"Gun","X"}, {"Gun","Z"},
+}
+
+local function SkillKey(w, s) return w .. "_" .. s end
+local function IsSkillReady(w, s)
+    local cd = Config.Cooldowns[SkillKey(w, s)] or 10
+    return (tick() - (State.SkillLastUsed[SkillKey(w, s)] or 0)) >= cd
+end
+local function MarkSkillUsed(w, s) State.SkillLastUsed[SkillKey(w, s)] = tick() end
+
+local function RunComboTick(target)
+    if not target or not target.HRP or not target.HRP.Parent then return end
+    if not ValidateTarget() then return end
+    local char, myHRP, hum = GetChar()
+    if not myHRP or not hum or hum.Health <= 0 then return end
+    local weapons = DetectWeapons()
+
+    for _, entry in ipairs(BURST_ORDER) do
+        local wType, skill = entry[1], entry[2]
+        local tool = weapons[wType]
+        if tool and IsSkillReady(wType, skill) then
+            AimAt(target.HRP)
+            if GetDist(myHRP.Position, target.HRP.Position) > 25 then SafeApproach(target.HRP) end
+            Equip(tool)
+            task.wait(0.04)
+            FireSkill(KEY_MAP[skill], skill, tool)
+            MarkSkillUsed(wType, skill)
+            SendHit(target)
+            return
+        end
+    end
+
+    local m1 = weapons.Melee or weapons.Sword or weapons.Fruit
+    if m1 then
+        if GetDist(myHRP.Position, target.HRP.Position) > 20 then SafeApproach(target.HRP) end
+        AimAt(target.HRP)
+        Equip(m1)
+        pcall(function()
+            VirtualUser:CaptureController()
+            VirtualUser:ClickButton1(Vector2.new(0, 0))
+        end)
+        pcall(function() m1:Activate() end)
+        SendHit(target)
+    end
+end
+
+local function OnCharacter(char)
+    local hum = char:WaitForChild("Humanoid")
+    State.LocalAlive = true
+    hum.Died:Connect(function()
+        State.LocalAlive = false
+        ClearCurrentTarget()
+    end)
+end
+if LocalPlayer.Character then OnCharacter(LocalPlayer.Character) end
+LocalPlayer.CharacterAdded:Connect(OnCharacter)
+
+Players.PlayerRemoving:Connect(function(plr)
+    local t = State.CurrentTarget
+    if t and t.Player == plr then ClearCurrentTarget() end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(Config.ComboTickRate)
+        RefreshSafeZones()
+        if Config.AutoBountyHunt and State.LocalAlive then
+            if State.CurrentTarget and not ValidateTarget() then ClearCurrentTarget() end
+            if not State.CurrentTarget then LockNewTarget() end
+            local t = State.CurrentTarget
+            if t and t.HRP and t.HRP.Parent then
+                local _, myHRP = GetChar()
+                if myHRP then
+                    local dist = GetDist(myHRP.Position, t.HRP.Position)
+                    if dist > Config.BountyMaxDist then
+                        ClearCurrentTarget()
+                    else
+                        if t.Hum.Health < State.LastTargetHP - 0.5 then
+                            State.LastTargetHP = t.Hum.Health
+                            State.LastDamageTime = tick()
+                        elseif tick() - State.LastDamageTime > 15 then
+                            ClearCurrentTarget()
+                        end
+                        ForcePvPOn()
+                        RunComboTick(t)
+                    end
+                end
+            end
+        else
+            if State.CurrentTarget then ClearCurrentTarget() end
+        end
+    end
+end)
+
+-- ============ FARM / WORK / SECRETS ============
+local function FindNearestEnemy()
+    local char = LocalPlayer.Character
+    local best, bestDist = nil, math.huge
+    local function check(m)
+        if not m or m == char then return end
+        local hrp = m:FindFirstChild("HumanoidRootPart")
+        local hum = m:FindFirstChildOfClass("Humanoid")
+        if hrp and hum and hum.Health > 0 and m.Name ~= LocalPlayer.Name then
+            local _, myHRP = GetChar()
+            if myHRP then
+                local d = GetDist(myHRP.Position, hrp.Position)
+                if d < bestDist then best, bestDist = m, d end
+            end
+        end
+    end
+    local enemies = Workspace:FindFirstChild("Enemies")
+    if enemies then for _, m in ipairs(enemies:GetChildren()) do check(m) end end
+    if not best then
+        for _, m in ipairs(Workspace:GetDescendants()) do
+            if m:IsA("Model") and m.Parent then
+                local pn = m.Parent.Name
+                if pn == "Enemies" or pn == "Characters" or pn == "NPCs" then check(m) end
+            end
+        end
+    end
+    return best
+end
+
+local function TriggerPromptsNear(range)
+    local _, hrp = GetChar()
+    if not hrp then return end
+    for _, d in ipairs(Workspace:GetDescendants()) do
+        if d:IsA("ProximityPrompt") and d.Enabled then
+            local parent = d.Parent
+            local pos
+            if parent then
+                if parent:IsA("BasePart") then pos = parent.Position
+                elseif parent:FindFirstChild("HumanoidRootPart") then pos = parent.HumanoidRootPart.Position end
+            end
+            if pos and (pos - hrp.Position).Magnitude <= (range or 80) then
+                pcall(function()
+                    if fireproximityprompt then fireproximityprompt(d)
+                    elseif getconnections then
+                        for _, c in ipairs(getconnections(d.Triggered)) do c:Fire() end
+                    end
+                end)
+            end
+        end
+    end
+end
+
+local function FindIslandCFrame(name)
+    local map = Workspace:FindFirstChild("Map")
+    if not map then return nil end
+    for _, d in ipairs(map:GetDescendants()) do
+        if (d:IsA("Model") or d:IsA("BasePart")) and d.Name:lower():find(name:lower(), 1, true) then
+            if d:IsA("BasePart") then return d.CFrame end
+            if d:FindFirstChild("HumanoidRootPart") then return d.HumanoidRootPart.CFrame end
+            local ok, cf = pcall(function() return d:GetPivot() end)
+            if ok and cf then return cf end
+        end
+    end
+    return nil
+end
+
+task.spawn(function()
+    while true do
+        task.wait(math.clamp(Config.FarmSpeed, 0.05, 1.0))
+        local char, hrp, hum = GetChar()
+        if hrp and hum and hum.Health > 0 then
+            if Config.AutoFarmLevel or Config.AutoWorkSystem or Config.AutoFarmNearest then
+                TriggerPromptsNear(90)
+                FireComm("CheckQuest")
+                local mob = FindNearestEnemy()
+                if mob then
+                    local mhrp = mob:FindFirstChild("HumanoidRootPart")
+                    if mhrp then
+                        hrp.CFrame = mhrp.CFrame * CFrame.new(0, 4, 5)
+                        SendHit({Char=mob, HRP=mhrp})
+                        local w = DetectWeapons()
+                        local sw = w.Sword or w.Melee or w.Fruit
+                        if sw then Equip(sw); pcall(function() sw:Activate() end) end
+                        pcall(function()
+                            VirtualUser:CaptureController()
+                            VirtualUser:ClickButton1(Vector2.new(0, 0))
+                        end)
+                    end
+                end
+            end
+            if Config.AutoSecretQuests then
+                for _, kw in ipairs({"Mirage","Kitsune","Prehistoric","Frozen","Secret"}) do
+                    local cf = FindIslandCFrame(kw)
+                    if cf then
+                        hrp.CFrame = CFrame.new(cf.Position + Vector3.new(0, 15, 0))
+                        task.wait(0.25)
+                        TriggerPromptsNear(120)
+                        FireComm("requestEntrance", cf.Position)
+                        break
+                    end
+                end
+            end
+        end
+    end
+end)
+
+LocalPlayer.Idled:Connect(function()
+    if Config.AntiAFK then
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new())
+    end
+end)
+
+task.spawn(function()
+    while true do
+        task.wait(0.4)
+        if Config.AutoNoClip then
+            local char = LocalPlayer.Character
+            if char then
+                for _, p in ipairs(char:GetDescendants()) do
+                    if p:IsA("BasePart") then p.CanCollide = false end
+                end
+            end
+        end
+    end
+end)
+
+local function ServerHop()
+    local function GetList(sort)
+        local url = "https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=" .. sort .. "&limit=100"
+        local ok, res = pcall(function()
+            if request then return request({Url=url, Method="GET"})
+            elseif http_request then return http_request({Url=url, Method="GET"}) end
+        end)
+        if ok and res and res.Body then
+            local ok2, data = pcall(function() return HttpService:JSONDecode(res.Body) end)
+            if ok2 and data and data.data then return data.data end
+        end
+        return {}
+    end
+    local servers = {}
+    for _, s in ipairs({"Asc","Desc"}) do
+        for _, srv in ipairs(GetList(s)) do
+            if srv.id ~= game.JobId and srv.playing < srv.maxPlayers then
+                table.insert(servers, srv)
+            end
+        end
+    end
+    table.sort(servers, function(a,b) return a.playing < b.playing end)
+    local target = servers[1]
+    if target then
+        local ok = pcall(function() TeleportService:TeleportToPlaceInstance(game.PlaceId, target.id, LocalPlayer) end)
+        if not ok then pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end) end
+    else
+        pcall(function() TeleportService:Teleport(game.PlaceId, LocalPlayer) end)
+    end
+end
+
+-- ============ UI ============
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "BunnyHub"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = GuiParent
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.new(0, 620, 0, 420)
+Main.Position = UDim2.new(0.5, -310, 0.5, -210)
+Main.BackgroundColor3 = Color3.fromRGB(24, 24, 26)
+Main.BorderSizePixel = 0
+Main.Active = true
+Main.Draggable = true
+Main.Parent = ScreenGui
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 10)
+
+task.spawn(function()
+    local vp = Workspace.CurrentCamera.ViewportSize
+    if vp.X < 700 then
+        local w, h = vp.X - 40, math.min(420, vp.Y - 80)
+        Main.Size = UDim2.new(0, w, 0, h)
+        Main.Position = UDim2.new(0.5, -w/2, 0.5, -h/2)
+    end
+end)
+
+local TopBar = Instance.new("Frame")
+TopBar.Size = UDim2.new(1, 0, 0, 36)
+TopBar.BackgroundColor3 = Color3.fromRGB(18, 18, 20)
+TopBar.Parent = Main
+Instance.new("UICorner", TopBar).CornerRadius = UDim.new(0, 10)
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(0, 280, 1, 0)
+Title.Position = UDim2.new(0, 14, 0, 0)
+Title.BackgroundTransparency = 1
+Title.Text = "Bunny Hub | Blox Fruits"
+Title.TextColor3 = Color3.fromRGB(235, 235, 235)
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 14
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Parent = TopBar
+
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.new(0, 32, 1, 0)
+MinBtn.Position = UDim2.new(1, -68, 0, 0)
+MinBtn.BackgroundTransparency = 1
+MinBtn.Text = "—"
+MinBtn.TextColor3 = Color3.fromRGB(200, 200, 200)
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.Parent = TopBar
+MinBtn.MouseButton1Click:Connect(function() Main.Visible = not Main.Visible end)
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 36, 1, 0)
+CloseBtn.Position = UDim2.new(1, -36, 0, 0)
+CloseBtn.BackgroundTransparency = 1
+CloseBtn.Text = "✕"
+CloseBtn.TextColor3 = Color3.fromRGB(200, 200, 200)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.Parent = TopBar
+CloseBtn.MouseButton1Click:Connect(function() ScreenGui:Destroy() end)
+
+local TopStatus = Instance.new("TextLabel")
+TopStatus.Size = UDim2.new(0, 250, 0, 28)
+TopStatus.Position = UDim2.new(1, -260, 0, 42)
+TopStatus.BackgroundColor3 = Color3.fromRGB(10, 10, 12)
+TopStatus.BackgroundTransparency = 0.15
+TopStatus.TextColor3 = Color3.fromRGB(255, 255, 255)
+TopStatus.Font = Enum.Font.GothamBold
+TopStatus.TextSize = 12
+TopStatus.Parent = Main
+
+task.spawn(function()
+    while ScreenGui.Parent do
+        local ping = math.floor(LocalPlayer:GetNetworkPing() * 1000)
+        local fps = math.floor(Workspace:GetRealPhysicsFPS())
+        local t = os.date("!*t")
+        TopStatus.Text = string.format("TIME : %d:%02d | FPS: %d | PING: %d ms", t.hour, t.min, fps, ping)
+        task.wait(0.5)
+    end
+end)
+
+local Sidebar = Instance.new("ScrollingFrame")
+Sidebar.Size = UDim2.new(0, 155, 1, -46)
+Sidebar.Position = UDim2.new(0, 10, 0, 42)
+Sidebar.BackgroundTransparency = 1
+Sidebar.BorderSizePixel = 0
+Sidebar.ScrollBarThickness = 2
+Sidebar.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Sidebar.Parent = Main
+local SLayout = Instance.new("UIListLayout", Sidebar)
+SLayout.Padding = UDim.new(0, 6)
+
+local Content = Instance.new("ScrollingFrame")
+Content.Size = UDim2.new(1, -180, 1, -50)
+Content.Position = UDim2.new(0, 170, 0, 42)
+Content.BackgroundTransparency = 1
+Content.BorderSizePixel = 0
+Content.ScrollBarThickness = 3
+Content.AutomaticCanvasSize = Enum.AutomaticSize.Y
+Content.Parent = Main
+
+local Pages = {}
+local ActiveContainer
+
+local function RegisterPage(name)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 0, 36)
+    btn.BackgroundColor3 = Color3.fromRGB(30, 30, 34)
+    btn.Text = "  " .. name
+    btn.TextColor3 = Color3.fromRGB(220, 220, 220)
+    btn.Font = Enum.Font.GothamMedium
+    btn.TextSize = 13
+    btn.TextXAlignment = Enum.TextXAlignment.Left
+    btn.Parent = Sidebar
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+    local container = Instance.new("ScrollingFrame")
+    container.Size = UDim2.new(1, 0, 1, 0)
+    container.BackgroundTransparency = 1
+    container.BorderSizePixel = 0
+    container.ScrollBarThickness = 2
+    container.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    container.Visible = false
+    container.Parent = Content
+    local lay = Instance.new("UIListLayout", container)
+    lay.Padding = UDim.new(0, 8)
+    Pages[name] = {Button=btn, Container=container}
+    btn.MouseButton1Click:Connect(function()
+        for _, p in pairs(Pages) do
+            p.Container.Visible = false
+            p.Button.BackgroundColor3 = Color3.fromRGB(30, 30, 34)
+        end
+        container.Visible = true
+        btn.BackgroundColor3 = Color3.fromRGB(50, 50, 60)
+    end)
+    return container
+end
+
+local function AddSection(title)
+    local s = Instance.new("TextLabel")
+    s.Size = UDim2.new(1, -10, 0, 26)
+    s.BackgroundTransparency = 1
+    s.Text = title
+    s.TextColor3 = Color3.fromRGB(245, 245, 245)
+    s.Font = Enum.Font.GothamBold
+    s.TextSize = 16
+    s.TextXAlignment = Enum.TextXAlignment.Left
+    s.Parent = ActiveContainer
+end
+
+local function AddToggle(title, desc, key, cb)
+    local f = Instance.new("Frame")
+    f.Size = UDim2.new(1, -10, 0, 48)
+    f.BackgroundColor3 = Color3.fromRGB(32, 32, 36)
+    f.Parent = ActiveContainer
+    Instance.new("UICorner", f).CornerRadius = UDim.new(0, 6)
+    local t = Instance.new("TextLabel")
+    t.Size = UDim2.new(0.75, 0, 0, 22)
+    t.Position = UDim2.new(0, 12, 0, 4)
+    t.BackgroundTransparency = 1
+    t.Text = title
+    t.TextColor3 = Color3.fromRGB(235, 235, 235)
+    t.Font = Enum.Font.GothamMedium
+    t.TextSize = 13
+    t.TextXAlignment = Enum.TextXAlignment.Left
+    t.Parent = f
+    local d = Instance.new("TextLabel")
+    d.Size = UDim2.new(0.75, 0, 0, 16)
+    d.Position = UDim2.new(0, 12, 0, 26)
+    d.BackgroundTransparency = 1
+    d.Text = desc or ""
+    d.TextColor3 = Color3.fromRGB(150, 150, 160)
+    d.Font = Enum.Font.Gotham
+    d.TextSize = 10
+    d.TextXAlignment = Enum.TextXAlignment.Left
+    d.Parent = f
+    local sw = Instance.new("TextButton")
+    sw.Size = UDim2.new(0, 44, 0, 22)
+    sw.Position = UDim2.new(1, -54, 0.5, -11)
+    sw.BackgroundColor3 = Color3.fromRGB(50, 50, 56)
+    sw.Text = ""
+    sw.Parent = f
+    Instance.new("UICorner", sw).CornerRadius = UDim.new(1, 0)
+    local knob = Instance.new("Frame")
+    knob.Size = UDim2.new(0, 16, 0, 16)
+    knob.Position = UDim2.new(0, 3, 0.5, -8)
+    knob.BackgroundColor3 = Color3.fromRGB(105, 105, 230)
+    knob.Parent = sw
+    Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+    local state = false
+    sw.MouseButton1Click:Connect(function()
+        state = not state
+        Config[key] = state
+        TweenService:Create(knob, TweenInfo.new(0.15), {
+            Position = state and UDim2.new(1, -19, 0.5, -8) or UDim2.new(0, 3, 0.5, -8)
+        }):Play()
+        TweenService:Create(sw, TweenInfo.new(0.15), {
+            BackgroundColor3 = state and Color3.fromRGB(100, 100, 235) or Color3.fromRGB(50, 50, 56)
+        }):Play()
+        if cb then cb(state) end
+    end)
+end
+
+local function AddButton(title, desc, cb)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(1, -10, 0, 44)
+    b.BackgroundColor3 = Color3.fromRGB(34, 34, 40)
+    b.Text = "  " .. title .. (desc and ("  —  " .. desc) or "")
+    b.TextColor3 = Color3.fromRGB(230, 230, 230)
+    b.Font = Enum.Font.GothamMedium
+    b.TextSize = 12
+    b.TextXAlignment = Enum.TextXAlignment.Left
+    b.Parent = ActiveContainer
+    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+    b.MouseButton1Click:Connect(function() if cb then cb() end end)
+end
+
+local function AddSlider(title, minV, maxV, defaultV, key)
+    local f = Instance.new("Frame")
+    f.Size = UDim2.new(1, -10, 0, 46)
+    f.BackgroundColor3 = Color3.fromRGB(32, 32, 36)
+    f.Parent = ActiveContainer
+    Instance.new("UICorner", f).CornerRadius = UDim.new(0, 6)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.55, 0, 1, 0)
+    lbl.Position = UDim2.new(0, 12, 0, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Text = title
+    lbl.TextColor3 = Color3.fromRGB(235, 235, 235)
+    lbl.Font = Enum.Font.GothamMedium
+    lbl.TextSize = 13
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.Parent = f
+    local valLbl = Instance.new("TextLabel")
+    valLbl.Size = UDim2.new(0, 50, 1, 0)
+    valLbl.Position = UDim2.new(0.82, 0, 0, 0)
+    valLbl.BackgroundTransparency = 1
+    valLbl.Text = string.format("%.2f", defaultV)
+    valLbl.TextColor3 = Color3.fromRGB(240, 240, 240)
+    valLbl.Font = Enum.Font.GothamBold
+    valLbl.TextSize = 12
+    valLbl.Parent = f
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(0, 100, 0, 6)
+    bar.Position = UDim2.new(0.55, 0, 0.5, -3)
+    bar.BackgroundColor3 = Color3.fromRGB(55, 55, 65)
+    bar.Parent = f
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(1, 0)
+    local fill = Instance.new("Frame")
+    fill.Size = UDim2.new((defaultV - minV) / (maxV - minV), 0, 1, 0)
+    fill.BackgroundColor3 = Color3.fromRGB(105, 105, 255)
+    fill.Parent = bar
+    Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, 0, 1, 0)
+    btn.BackgroundTransparency = 1
+    btn.Text = ""
+    btn.Parent = bar
+    local dragging = false
+    local function update(input)
+        local pos = math.clamp((input.Position.X - bar.AbsolutePosition.X) / bar.AbsoluteSize.X, 0, 1)
+        local v = minV + (maxV - minV) * pos
+        v = math.floor(v * 100) / 100
+        fill.Size = UDim2.new(pos, 0, 1, 0)
+        valLbl.Text = string.format("%.2f", v)
+        Config[key] = v
+    end
+    btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = true; update(input)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            update(input)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+end
+
+-- ============ PAGES ============
+ActiveContainer = RegisterPage("Bounty")
+AddSection("Auto Bounty — Force PvP + 4-Weapon Rotation")
+AddToggle("Auto Bounty Hunt", "1-target lock until killed, auto next", "AutoBountyHunt")
+AddToggle("Force PvP ON", "Auto turn PvP on before combo", "ForcePvPOn")
+AddToggle("Target Lowest Health", "Prefer weaker targets", "BountyLowestHP")
+AddToggle("Skip Safe Zones", "Ignore PvP-off / safe zones", "BountySafeZoneSkip")
+AddSlider("Combo Tick Rate", 0.08, 0.4, 0.14, "ComboTickRate")
+AddSlider("Aim Offset", 3, 12, 6, "AimOffset")
+AddSlider("Step Size", 50, 200, 90, "StepSize")
+AddSlider("Step Delay", 0.05, 0.3, 0.10, "StepDelay")
+AddSlider("Max Bounty Dist", 300, 3000, 1200, "BountyMaxDist")
+
+ActiveContainer = RegisterPage("Farm")
+AddSection("Auto Farm / Work")
+AddSlider("Farm Speed", 0.05, 1.0, 0.25, "FarmSpeed")
+AddToggle("Auto Farm Level", "Teleport to mobs and attack", "AutoFarmLevel")
+AddToggle("Auto Complete Work System", "Auto work / NPC tasks", "AutoWorkSystem")
+AddToggle("Auto Farm Nearest", "Farm nearest mobs", "AutoFarmNearest")
+AddToggle("Auto Secret Quests", "Teleport to secret islands", "AutoSecretQuests")
+
+ActiveContainer = RegisterPage("Sea")
+AddSection("Movement")
+AddToggle("Auto No Clip", "Disable character collision", "AutoNoClip")
+AddButton("Teleport To Frozen Dimension", "Auto-find & teleport", function()
+    local cf = FindIslandCFrame("Frozen")
+    local _, hrp = GetChar()
+    if cf and hrp then hrp.CFrame = CFrame.new(cf.Position + Vector3.new(0, 15, 0)) end
+end)
+AddButton("Teleport To Prehistoric Island", "Auto-find & teleport", function()
+    local cf = FindIslandCFrame("Prehistoric")
+    local _, hrp = GetChar()
+    if cf and hrp then hrp.CFrame = CFrame.new(cf.Position + Vector3.new(0, 15, 0)) end
+end)
+AddButton("Teleport To Kitsune Island", "Auto-find & teleport", function()
+    local cf = FindIslandCFrame("Kitsune")
+    local _, hrp = GetChar()
+    if cf and hrp then hrp.CFrame = CFrame.new(cf.Position + Vector3.new(0, 15, 0)) end
+end)
+
+ActiveContainer = RegisterPage("Server Hop")
+AddSection("Server Hop")
+AddButton("Hop To Low Player Server", "Asc+Desc, picks lowest players", function() ServerHop() end)
+
+ActiveContainer = RegisterPage("Misc")
+AddSection("Misc")
+AddToggle("Anti-AFK", "Prevent 20-min disconnect", "AntiAFK")
+
+ActiveContainer = RegisterPage("Status")
+AddSection("Live Status")
+local StatusLbl = Instance.new("TextLabel")
+StatusLbl.Size = UDim2.new(1, -10, 0, 180)
+StatusLbl.BackgroundColor3 = Color3.fromRGB(32, 32, 36)
+StatusLbl.TextColor3 = Color3.fromRGB(220, 220, 220)
+StatusLbl.Font = Enum.Font.Gotham
+StatusLbl.TextSize = 12
+StatusLbl.TextXAlignment = Enum.TextXAlignment.Left
+StatusLbl.TextYAlignment = Enum.TextYAlignment.Top
+StatusLbl.Text = "Loading..."
+StatusLbl.Parent = ActiveContainer
+
+task.spawn(function()
+    while ScreenGui.Parent do
+        local t = State.CurrentTarget
+        local cur = "None"
+        if t and t.Player and t.Player.Parent then
+            cur = string.format("%s (B:%d HP:%d)", t.Player.Name, t.Bounty or 0, math.floor(t.Hum and t.Hum.Health or 0))
+        end
+        local readyList = {}
+        for _, e in ipairs(BURST_ORDER) do
+            if IsSkillReady(e[1], e[2]) then table.insert(readyList, e[1]:sub(1,1)..e[2]) end
+        end
+        local noDmg = State.CurrentTarget and math.floor(tick() - State.LastDamageTime) or 0
+        StatusLbl.Text = string.format(
+            "Player: %s\nPlatform: %s\nLocal PvP: %s\nForce PvP: %s\nAuto Bounty: %s\nTarget: %s\nNo-Dmg Timer: %ds\nKilled: %d\nLast: %s\nLocal Bounty: %d\nReady Skills: %s",
+            LocalPlayer.Name,
+            (IS_TOUCH and "Mobile" or "PC"),
+            IsLocalPvPOn() and "ON" or "OFF",
+            Config.ForcePvPOn and "ON" or "OFF",
+            Config.AutoBountyHunt and "ON" or "OFF",
+            cur,
+            noDmg,
+            State.KilledCount,
+            State.LastKilled,
+            GetBounty(LocalPlayer),
+            #readyList > 0 and table.concat(readyList, " ") or "all on CD (M1 spam)"
+        )
+        task.wait(0.5)
+    end
+end)
+
+if Pages["Bounty"] then Pages["Bounty"].Button.MouseButton1Click:Fire() end
+
+Notify("Loaded — All Fixes Applied | Platform: " .. (IS_TOUCH and "Mobile" or "PC"))
